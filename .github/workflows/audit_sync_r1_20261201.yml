@@ -6,6 +6,7 @@ on:
 
 jobs:
   test:
+    needs: focused-and-baseline
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -78,12 +79,15 @@ jobs:
     
 
   docs:
+    needs: focused-and-baseline
     runs-on: ubuntu-latest
     strategy:
       matrix:
         candidate: [3ae00a71252d3c1084064d4cfcc338ad238cccc1, eded7fd1e56ef268f3ba28b67c90fb4411bcfc47]
     steps:
     - uses: actions/checkout@v4
+      with:
+        ref: ${{ matrix.candidate }}
     
     - name: Set up Python 3.10
       uses: actions/setup-python@v4
