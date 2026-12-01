@@ -1,0 +1,229 @@
+name: Sync validation r3 20261201
+
+on:
+  push:
+    branches: ['audit/sync-validation-r3-20261201']
+
+jobs:
+  test:
+    needs: focused-and-baseline
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [3ae00a71252d3c1084064d4cfcc338ad238cccc1, 30dd74e8efbe2f1e67581339b3bde25c68a0a574]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ['3.10', '3.11', '3.12', '3.13']
+        include:
+          - os: ubuntu-22.04
+            python-version: '3.9'
+            candidate: 3ae00a71252d3c1084064d4cfcc338ad238cccc1
+          - os: ubuntu-22.04
+            python-version: '3.9'
+            candidate: 30dd74e8efbe2f1e67581339b3bde25c68a0a574
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ matrix.candidate }}
+    
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+    
+    - name: Cache pip packages
+      uses: actions/cache@v3
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt', '**/pyproject.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e .[dev]
+
+    - name: Install and verify NumPy 2.x
+      if: ${{ matrix.python-version == '3.12' || matrix.python-version == '3.13' }}
+      run: |
+        python -m pip install "numpy>=2"
+        python -c "import numpy as np; major = int(np.__version__.split('.', 1)[0]); print('numpy', np.__version__); raise SystemExit(0 if major >= 2 else 1)"
+
+    - name: List installed packages
+      run: pip list
+    
+    - name: Lint with flake8
+      run: |
+        # Stop the build if there are Python syntax errors or undefined names
+        flake8 causationentropy --count --select=E9,F63,F7,F82 --show-source --statistics
+        # Exit-zero treats all errors as warnings
+        flake8 causationentropy --count --exit-zero --max-complexity=10 --max-line-length=88 --statistics
+    
+    - name: Check code formatting with Black
+      run: |
+        black --check --diff causationentropy/
+    
+    - name: Sort imports with isort
+      run: |
+        isort --check-only --diff causationentropy/
+    
+    - name: Type check with mypy
+      run: |
+        mypy causationentropy/ || true  # Allow mypy to fail for now
+    
+    - name: Test with pytest
+      run: |
+        python -m pytest causationentropy/tests/ --cov=causationentropy --cov-report=xml --cov-report=term-missing -v
+    
+
+  docs:
+    needs: focused-and-baseline
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        candidate: [3ae00a71252d3c1084064d4cfcc338ad238cccc1, 30dd74e8efbe2f1e67581339b3bde25c68a0a574]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ matrix.candidate }}
+    
+    - name: Set up Python 3.10
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.10'
+    
+    - name: Install documentation dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e .[docs]
+    
+    - name: Build documentation
+      run: |
+        cd docs/
+        make html
+    
+    - name: Check for broken links in docs
+      run: |
+        cd docs/
+        make linkcheck || true  # Allow link check to fail for now
+
+  focused-and-baseline:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [bdc777edd66c0de18e85f7a8217f1753ce69f554, 3ae00a71252d3c1084064d4cfcc338ad238cccc1, 30dd74e8efbe2f1e67581339b3bde25c68a0a574]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.candidate }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e '.[dev]'
+      - name: Focused tests
+        shell: bash
+        run: |
+          paths=(causationentropy/tests/test_discovery.py causationentropy/tests/test_poisson_discovery.py)
+          for p in causationentropy/tests/test_information_lasso.py causationentropy/tests/test_information_screened_ocse.py; do
+            if [ -f "$p" ]; then paths+=("$p"); fi
+          done
+          python -m pytest "${paths[@]}" -v
+          git diff --check bdc777edd66c0de18e85f7a8217f1753ce69f554 HEAD
+      - name: Upstream baseline full suite
+        if: matrix.candidate == 'bdc777edd66c0de18e85f7a8217f1753ce69f554'
+        run: python -m pytest causationentropy/tests/ -v
+  benchmark:
+    needs: [focused-and-baseline, test, docs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 30dd74e8efbe2f1e67581339b3bde25c68a0a574
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          ref: bda5013805bf455efbc00cbdfea5da5973f2dca4
+          path: old-audit
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -e '.[dev]'
+      - name: Copy the previously reviewed research harness
+        run: |
+          cp old-audit/benchmarks/path_b_screening.py benchmarks/path_b_screening.py
+          cp old-audit/causationentropy/tests/test_path_b_screening_benchmark.py causationentropy/tests/test_path_b_screening_benchmark.py
+          python - <<'PY'
+          from pathlib import Path
+          audit = Path("benchmarks/path_b_screening.py")
+          source = audit.read_text()
+          old = '        n_shuffles=n_shuffles,\n        information=information,\n    )\n    return [screen'
+          new = '        n_shuffles=n_shuffles,\n        information=information,\n        preserve_history=True,\n    )\n    return [screen'
+          assert source.count(old) == 1
+          audit.write_text(source.replace(old, new))
+          p = Path("causationentropy/tests/test_path_b_screening_benchmark.py")
+          s = p.read_text()
+          old = '81, [1.0], "gaussian", 9, True)'
+          assert old in s
+          s = s.replace(old, '81, [1.0], "gaussian", 49, True)')
+          old = '    assert production["parent_complete"]'
+          assert old in s
+          s = s.replace(old, '    assert 1 in production["full_support"]\n' + old)
+          p.write_text(s)
+          PY
+          python -m pytest causationentropy/tests/test_path_b_screening_benchmark.py -v
+      - name: Reproduce frozen Gaussian and cancellation settings
+        run: |
+          python -m benchmarks.path_b_screening --n 12 --sample-sizes 150 300 600 --seeds 0 1 2 3 4 --retentions .1 .2 .4 --n-shuffles 49 --output benchmark-results/audit_r3_20261201_gaussian
+          python -m benchmarks.path_b_screening --family cancellation --n 20 --sample-sizes 150 300 600 --seeds 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 --retentions .1 .2 .4 --output benchmark-results/audit_r3_20261201_cancellation
+      - name: Record updated truth metrics and paired historical deltas
+        run: |
+          python - <<'PY'
+          import csv, json, hashlib
+          from pathlib import Path
+          root = Path("benchmark-results")
+          output = []
+          for family in ("gaussian", "cancellation"):
+              new = root / ("audit_r3_20261201_" + family)
+              old = Path("old-audit/benchmarks/results/pathb_review_20261022_02") / family
+              previous = json.loads((old / "summary.json").read_text())["cells"]
+              index = {(x["T"], x["retention_target"], x["method"]): x for x in previous}
+              rows = [json.loads(line) for line in (new / "targets.jsonl").read_text().splitlines()]
+              for cell in json.loads((new / "summary.json").read_text())["cells"]:
+                  key = (cell["T"], cell["retention_target"], cell["method"])
+                  group = [r for r in rows if (r["T"], r["retention_target"], r["method"]) == key]
+                  item = dict(cell)
+                  if family == "gaussian":
+                      total_neg = sum(r["n"] - 1 - len(r["truth"]) for r in group)
+                      for prefix, label in [("", "screened"), ("full_", "full")]:
+                          tp, fp, fn = [sum(r[prefix + k] for r in group) for k in ("TP", "FP", "FN")]
+                          item.update({label+"_TP": tp, label+"_FP": fp, label+"_FN": fn,
+                                       label+"_TPR": tp/(tp+fn) if tp+fn else None,
+                                       label+"_FPR": fp/total_neg if total_neg else None,
+                                       label+"_precision": tp/(tp+fp) if tp+fp else None})
+                  for metric in ("parent_recall","parent_complete_target_rate","full_support_coverage","final_F1","full_F1","cmi_reduction"):
+                      before = index[key].get(metric)
+                      after = cell.get(metric)
+                      item["previous_"+metric] = before
+                      item["delta_"+metric] = after-before if before is not None and after is not None else None
+                  output.append(item)
+          fields = sorted({key for row in output for key in row})
+          with (root / "audit_r3_20261201_comparison.csv").open("w") as stream:
+              writer = csv.DictWriter(stream, fieldnames=fields)
+              writer.writeheader()
+              writer.writerows(output)
+          paths = [Path("causationentropy/core/discovery.py")] + list(Path("causationentropy/core/information").glob("*.py"))
+          (root / "audit_r3_20261201_source_hashes.json").write_text(json.dumps({str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}, indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: audit_r3_20261201
+          path: benchmark-results/
