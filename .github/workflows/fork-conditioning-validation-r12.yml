@@ -1,0 +1,50 @@
+name: Fork numerical-conditioning validation
+on:
+  push:
+    branches: [ validation-gaussian-conditioning-r12-20261209 ]
+permissions:
+  contents: read
+jobs:
+  real-repo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 792d347dc4063f1ec2be09487c4dfaade1dfb2ef
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install actual repository dependencies
+        run: |
+          python -m pip install -e '.[dev,docs,plotting]'
+          python -c 'import numpy; assert int(numpy.__version__.split(".")[0]) >= 2'
+          git rev-parse HEAD
+          git diff --check 5381ec622e247e27f4152c7bce4c674c376e0d70 HEAD
+      - name: Reproduce counterexample on prior head
+        run: |
+          git worktree add --detach /tmp/baseline 5381ec622e247e27f4152c7bce4c674c376e0d70
+          cp causationentropy/tests/test_gaussian_cmi_near_collinearity.py /tmp/baseline/causationentropy/tests/
+          cd /tmp/baseline
+          PYTHONPATH=/tmp/baseline python -m pytest -q causationentropy/tests/test_gaussian_cmi_near_collinearity.py -k near_collinear_residual > /tmp/baseline.log 2>&1 && rc=0 || rc=$?
+          cat /tmp/baseline.log
+          test "$rc" = 1
+      - name: Focused regressions
+        run: python -m pytest causationentropy/tests/test_information_lasso.py causationentropy/tests/test_gaussian_cmi_near_collinearity.py causationentropy/tests/core/information/test_conditional_mutual_information.py causationentropy/tests/test_gaussian_shuffle_cache.py causationentropy/tests/test_shuffle_test.py -q
+      - name: Lint and formatting
+        run: |
+          flake8 causationentropy --count --select=E9,F63,F7,F82 --show-source --statistics
+          black --check --diff causationentropy/
+          isort --check-only --diff causationentropy/
+      - name: Full repository tests
+        run: python -m pytest causationentropy/tests/ --cov=causationentropy --cov-report=xml --cov-report=term-missing -v
+      - name: Documentation
+        run: |
+          cd docs
+          make html
