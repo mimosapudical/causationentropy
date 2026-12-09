@@ -1,0 +1,72 @@
+name: Fork patch coverage validation
+on:
+  push:
+    branches: [ validation-coverage-r15-20261209 ]
+permissions:
+  contents: read
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f92fbde76171a4c516727163ab1642e46d4f3ea5
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install -e '.[dev,docs,plotting]'
+          git rev-parse HEAD
+          git diff --check 68d01981771bfdeaaf0761952dcc338ae0821a18 HEAD
+      - name: Focused tests
+        run: python -m pytest causationentropy/tests/test_information_lasso.py causationentropy/tests/test_gaussian_cmi_near_collinearity.py causationentropy/tests/test_information_screened_ocse.py -q
+      - name: Formatting
+        run: |
+          flake8 causationentropy --count --select=E9,F63,F7,F82 --show-source --statistics
+          black --check --diff causationentropy/
+          isort --check-only --diff causationentropy/
+      - name: Full repository tests
+        run: python -m pytest causationentropy/tests/ --cov=causationentropy --cov-report=term-missing --cov-report=xml -v
+      - name: Verify every added executable line
+        run: |
+          python -m coverage json -o /tmp/coverage_r15.json
+          python - <<'PY'
+          import json
+          import re
+          import subprocess
+          data = json.load(open('/tmp/coverage_r15.json'))['files']
+          base = '0c0ecc5792aa8fdffecde4a1dfffa34db9076714'
+          for path, expected in {
+              'causationentropy/core/discovery.py': [357,721,742,761,831,867,904],
+              'causationentropy/core/information/conditional_mutual_information.py': [142,143],
+          }.items():
+              entry = data[path]
+              missed = set(entry['missing_lines'])
+              executed = set(entry['executed_lines'])
+              patch = subprocess.check_output(['git','diff','--unified=0',base,'HEAD','--',path],text=True)
+              added = set()
+              line = 0
+              for row in patch.splitlines():
+                  if row.startswith('@@'):
+                      line = int(re.search(r'\+(\d+)', row).group(1))
+                  elif row.startswith('+') and not row.startswith('+++'):
+                      added.add(line)
+                      line += 1
+                  elif row.startswith(' '):
+                      line += 1
+              print('PATCH',path,'executed',len(added & executed),'missing',sorted(added & missed))
+              assert set(expected) <= executed, (path, set(expected)-executed)
+              assert not (added & missed), (path,added & missed)
+          PY
+      - name: Documentation
+        run: |
+          cd docs
+          make html
