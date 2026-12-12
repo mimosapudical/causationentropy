@@ -42,6 +42,7 @@ def discover_network(
     information_lasso_conditioning_size: int = 25,
     information_lasso_conditioning_repeats: int = 3,
     screen_retention: float = 0.40,
+    screen_joint_rescue: bool = False,
 ) -> nx.MultiDiGraph:
     r"""
     Infer a causal graph via Optimal Causation Entropy (oCSE).
@@ -133,6 +134,9 @@ def discover_network(
         Soft target fraction of external lagged candidates retained by the
         information_screened method before restricted oCSE refinement.
         Ignored by other methods. Appended to preserve existing positional calls.
+    screen_joint_rescue : bool, default=False
+        Experimental interaction-priority rescue within the existing soft budget.
+        Does not change the downstream single-variable oCSE refinement.
 
     information_lasso_conditioning : str, default='auto'
         Weight conditioning strategy for Information-LASSO only: 'auto',
@@ -324,6 +328,7 @@ def discover_network(
                 Z_init,
                 rng,
                 retention=screen_retention,
+                joint_rescue=screen_joint_rescue,
                 alpha_forward=alpha_forward,
                 alpha_backward=alpha_backward,
                 n_shuffles=n_shuffles,
@@ -852,6 +857,7 @@ def information_screened_optimal_causation_entropy(
     metric="euclidean",
     k_means=5,
     bandwidth="silverman",
+    joint_rescue=False,
 ):
     r"""Screen with Information-LASSO plus conditional rescue, then refine.
 
@@ -904,7 +910,22 @@ def information_screened_optimal_causation_entropy(
                 score = -np.inf
             scored.append((float(score), int(j)))
 
-        scored.sort(key=lambda item: (-item[0], item[1]))
+        if joint_rescue:
+            from causationentropy.core.information.joint_rescue import (
+                joint_rescue_priority,
+            )
+
+            priority, cutoff = joint_rescue_priority(X, Y, Z_init, endpoint)
+            scored.sort(
+                key=lambda item: (
+                    -float(priority[item[1]] >= cutoff),
+                    -float(priority[item[1]]) if priority[item[1]] >= cutoff else 0.0,
+                    -item[0],
+                    item[1],
+                )
+            )
+        else:
+            scored.sort(key=lambda item: (-item[0], item[1]))
         selected.update(j for _score, j in scored[: target_size - len(selected)])
 
     screened = sorted(selected)
