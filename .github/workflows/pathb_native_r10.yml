@@ -1,0 +1,131 @@
+name: Native screened oCSE research benchmark r10
+on:
+  push:
+    branches: [research/pathb-native-benchmark-r10]
+    paths: ['.github/workflows/pathb_native_r10.yml']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        scenario: [linear, weak, product, xor, square, null]
+        estimator: [gaussian, knn]
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      SCENARIO: ${{ matrix.scenario }}
+      ESTIMATOR: ${{ matrix.estimator }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -e .
+      - name: Run paired native discovery
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import contextlib
+          import csv
+          import hashlib
+          import io
+          import json
+          import os
+          import time
+          import numpy as np
+          from causationentropy import discover_network
+
+          kind = os.environ["SCENARIO"]
+          estimator = os.environ["ESTIMATOR"]
+          arms = [(0.40, False), (0.40, True), (0.20, False), (0.20, True)]
+          rows = []
+
+          def generate(n, t, seed):
+              rng = np.random.default_rng(seed)
+              x = rng.normal(size=(t + 100, n))
+              parents = [0, 1] if kind in ("product", "xor") else (
+                  [0] if kind in ("linear", "weak", "square") else [])
+              for i in range(1, len(x)):
+                  a, b = x[i - 1, :2]
+                  signal = {
+                      "linear": 1.2 * a,
+                      "weak": 0.25 * a,
+                      "product": 1.6 * a * b,
+                      "xor": 1.6 * np.sign(a) * np.sign(b),
+                      "square": 1.2 * (a*a - 1),
+                      "null": 0.0,
+                  }[kind]
+                  x[i, -1] = 0.25 * x[i-1, -1] + signal + 0.6 * x[i, -1]
+              return x[100:], {(f"X{j}", f"X{n-1}", 1) for j in parents}
+
+          def metrics(pred, truth, universe):
+              tp = len(pred & truth)
+              fp = len(pred - truth)
+              fn = len(truth - pred)
+              tn = universe - tp - fp - fn
+              assert tn >= 0
+              return dict(tp=tp, fp=fp, fn=fn, tn=tn,
+                  precision=tp/(tp+fp) if tp+fp else None,
+                  recall=tp/(tp+fn) if tp+fn else None,
+                  f1=2*tp/(2*tp+fp+fn) if truth else None,
+                  fpr=fp/(fp+tn) if fp+tn else None)
+
+          for n, t in [(8, 240), (12, 480)]:
+              for seed in (1103, 2207, 3301):
+                  data, truth = generate(n, t, seed)
+                  digest = hashlib.sha256(data.tobytes()).hexdigest()
+                  order = np.random.default_rng(seed + n).permutation(len(arms))
+                  for arm in order:
+                      budget, joint = arms[int(arm)]
+                      start = time.perf_counter()
+                      with contextlib.redirect_stdout(io.StringIO()):
+                          graph = discover_network(
+                              data, method="information_screened",
+                              information=estimator, max_lag=1,
+                              n_shuffles=39, k_means=5, n_jobs=1,
+                              random_state=seed+17,
+                              screen_retention=budget,
+                              screen_joint_rescue=joint,
+                          )
+                      elapsed = time.perf_counter() - start
+                      pred = {(u,v,int(d["lag"])) for u,v,d in graph.edges(data=True)}
+                      valid = {(f"X{i}", f"X{j}", 1)
+                               for i in range(n) for j in range(n) if i != j}
+                      assert pred <= valid, (pred-valid)
+                      row = dict(scenario=kind, estimator=estimator, n=n, t=t,
+                                 seed=seed, data_sha256=digest, retention=budget,
+                                 joint=joint, seconds=elapsed,
+                                 **metrics(pred, truth, n*(n-1)))
+                      rows.append(row)
+                      print("NATIVE_ROW "+json.dumps(row, sort_keys=True), flush=True)
+          assert len(rows) == 24
+          with open("native_r10.csv", "w", newline="") as f:
+              w = csv.DictWriter(f, fieldnames=list(rows[0]))
+              w.writeheader()
+              w.writerows(rows)
+          for n in (8, 12):
+              for budget in (0.40, 0.20):
+                  old = sorted([r for r in rows if r["n"]==n and r["retention"]==budget and not r["joint"]], key=lambda r:r["seed"])
+                  new = sorted([r for r in rows if r["n"]==n and r["retention"]==budget and r["joint"]], key=lambda r:r["seed"])
+                  assert len(old)==len(new)==3
+                  assert [r["data_sha256"] for r in old]==[r["data_sha256"] for r in new]
+                  def avg(rr, key):
+                      vals = [r[key] for r in rr if r[key] is not None]
+                      return float(np.mean(vals)) if vals else None
+                  summary = dict(n=n, retention=budget, scenario=kind, estimator=estimator,
+                      old={k:avg(old,k) for k in ("f1","recall","precision","fpr","seconds")},
+                      new={k:avg(new,k) for k in ("f1","recall","precision","fpr","seconds")},
+                      speedup=sum(r["seconds"] for r in old)/sum(r["seconds"] for r in new))
+                  print("NATIVE_SUMMARY "+json.dumps(summary, sort_keys=True), flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-r10-${{ matrix.scenario }}-${{ matrix.estimator }}
+          path: native_r10.csv
+          retention-days: 3
