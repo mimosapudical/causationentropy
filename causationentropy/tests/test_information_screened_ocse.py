@@ -319,8 +319,12 @@ def test_discover_network_preserves_legacy_positional_arguments():
             "information_lasso_conditioning_size",
             "information_lasso_conditioning_repeats",
             "screen_retention",
+            "screen_joint_rescue",
         ]
     )
+    assert inspect.signature(discovery.discover_network).parameters[
+        "screen_joint_rescue"
+    ].default is False
     data = np.random.default_rng(17).normal(size=(40, 3))
     positional = discovery.discover_network(
         data,
